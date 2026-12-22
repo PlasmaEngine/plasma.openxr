@@ -1,8 +1,8 @@
 using System;
 using System.IO;
 using System.IO.Compression;
-using System.Linq;
 using System.Net.Http;
+using System.Security.Cryptography;
 using PlasmaBuild.Core.Configuration;
 using PlasmaBuild.Core.Rules;
 
@@ -13,7 +13,8 @@ public static class PlasmaBuildOpenXR
     private const string DownloadUrl = "https://www.nuget.org/api/v2/package/OpenXR/" + Version;
 
     // Must match AgilitySdkModule.Version in the engine: RendererDX12's headers are built against it.
-    public const string AgilitySdkVersion = "1.619.5";
+    public const string AgilitySdkVersion = "1.621.0";
+    private const string AgilitySdkSha256 = "560FB6B1904812529FB505A71840674EC1F34BBE48FBA47729170370CDAF0141";
     private const string AgilitySdkPackageName = "microsoft.direct3d.d3d12." + AgilitySdkVersion + ".nupkg";
     private const string AgilitySdkDownloadUrl =
         "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/" + AgilitySdkVersion + "/" + AgilitySdkPackageName;
@@ -46,7 +47,7 @@ public static class PlasmaBuildOpenXR
     public static string EnsureAgilitySdkInclude(BuildContext context)
     {
         var sdkPath = Path.Combine(GetThirdPartyRoot(context), "AgilitySDK-" + AgilitySdkVersion);
-        EnsureNuGetPackage(context, AgilitySdkPackageName, AgilitySdkDownloadUrl, sdkPath, HasExpectedAgilitySdkFiles);
+        EnsureNuGetPackage(context, AgilitySdkPackageName, AgilitySdkDownloadUrl, sdkPath, HasExpectedAgilitySdkFiles, AgilitySdkSha256);
         return GetAgilitySdkInclude(sdkPath);
     }
 
@@ -76,7 +77,7 @@ public static class PlasmaBuildOpenXR
     ///
     /// A cached archive that fails to extract is treated as a broken download and fetched again once.
     private static void EnsureNuGetPackage(BuildContext context, string packageName, string url, string extractPath,
-        Func<string, bool> hasExpectedFiles)
+        Func<string, bool> hasExpectedFiles, string expectedSha256 = null)
     {
         if (hasExpectedFiles(extractPath))
         {
@@ -93,13 +94,13 @@ public static class PlasmaBuildOpenXR
 
         try
         {
-            ZipFile.ExtractToDirectory(archivePath, extractPath, overwriteFiles: true);
+            ExtractPackage(archivePath, extractPath, expectedSha256);
         }
         catch (InvalidDataException)
         {
             File.Delete(archivePath);
             DownloadFile(url, archivePath);
-            ZipFile.ExtractToDirectory(archivePath, extractPath, overwriteFiles: true);
+            ExtractPackage(archivePath, extractPath, expectedSha256);
         }
 
         if (!hasExpectedFiles(extractPath))
@@ -107,6 +108,18 @@ public static class PlasmaBuildOpenXR
             throw new InvalidOperationException(
                 $"Extracting '{packageName}' finished, but '{extractPath}' does not contain the expected files.");
         }
+    }
+
+    private static void ExtractPackage(string archivePath, string destination, string expectedSha256)
+    {
+        using var archive = File.OpenRead(archivePath);
+        if (expectedSha256 != null && Convert.ToHexString(SHA256.HashData(archive)) != expectedSha256)
+        {
+            throw new InvalidDataException($"'{archivePath}' failed SHA-256 verification.");
+        }
+
+        archive.Position = 0;
+        ZipFile.ExtractToDirectory(archive, destination, overwriteFiles: true);
     }
 
     private static void DownloadFile(string url, string targetPath)
@@ -173,15 +186,11 @@ public class OpenXRPluginModule : ModuleRules
     private static string FindAgilitySdkInclude(BuildContext context)
     {
         var thirdParty = Path.Combine(PlasmaPackageSdk.Root, "Intermediate", "PlasmaBuild", "ThirdParty");
-        if (Directory.Exists(thirdParty))
+        // Several versions can coexist. Only reuse headers matching the renderer's pin.
+        var sdkPath = Path.Combine(thirdParty, "AgilitySDK-" + PlasmaBuildOpenXR.AgilitySdkVersion);
+        if (PlasmaBuildOpenXR.HasExpectedAgilitySdkFiles(sdkPath))
         {
-            foreach (var dir in Directory.GetDirectories(thirdParty, "AgilitySDK-*").OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase))
-            {
-                if (PlasmaBuildOpenXR.HasExpectedAgilitySdkFiles(dir))
-                {
-                    return PlasmaBuildOpenXR.GetAgilitySdkInclude(dir);
-                }
-            }
+            return PlasmaBuildOpenXR.GetAgilitySdkInclude(sdkPath);
         }
 
         return PlasmaBuildOpenXR.EnsureAgilitySdkInclude(context);
